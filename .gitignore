@@ -1,0 +1,10 @@
+.intienv
+inti_data.db
+inti_data.db-wal
+inti_data.db-shm
+disclosed_reports.db
+disclosed_reports.db-wal
+disclosed_reports.db-shm
+venv/
+__pycache__/
+*.pyc

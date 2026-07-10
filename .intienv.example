@@ -1,0 +1,6 @@
+# Copy to .intienv and fill in your own values. NEVER commit .intienv.
+# Your Intigriti username (shown in required program headers).
+INTI_USERNAME=your_intigriti_username
+# Intigriti Researcher API personal access token.
+# Generate at: https://app.intigriti.com/researcher/personal-access-tokens
+INTI_API_TOKEN=your_researcher_api_token
