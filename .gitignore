@@ -8,3 +8,5 @@ disclosed_reports.db-shm
 venv/
 __pycache__/
 *.pyc
+
+logs/

@@ -2,8 +2,9 @@
 
 Pulls your accessible Intigriti programs, their scopes (domains) and rules of
 engagement into a local SQLite DB, then exposes tools that let any MCP client
-(Claude Code / Desktop) search programs, pull scope, and generate an attack
-briefing via `hack(handle)`.
+(Claude Code / Desktop) search programs, pull scope, track what changed
+(`recent_changes`, `scope_diff` — new in-scope assets are the freshest surface),
+and generate an attack briefing via `hack(handle)`.
 
 It reuses the h1-brain public disclosed-reports database (if present) as a
 general weakness-pattern knowledge base — attack techniques transfer across
@@ -16,13 +17,14 @@ import asyncio
 import json
 import os
 import sqlite3
+import time
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
 # --- Config ---
 INTI_API_TOKEN = os.environ["INTI_API_TOKEN"]
-INTI_USERNAME = os.environ.get("INTI_USERNAME", "srj9075")
+INTI_USERNAME = os.environ.get("INTI_USERNAME", "{your-intigriti-username}")
 INTI_BASE_URL = "https://api.intigriti.com/external/researcher/v1"
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
@@ -501,6 +503,186 @@ async def get_disclosed_report(report_id: int) -> str:
 
 # --- The main entry point: hack(handle) ---
 
+# --- Change tracking: fresh attack surface ---
+# The researcher API exposes a program activity feed (status changes, new scope
+# versions, new rules-of-engagement versions). New in-scope assets are the least
+# hunted part of any program, so surfacing them quickly is the point here.
+
+_DOMAINS_EVENT = "New domains version added"
+_ROE_EVENT = "New rules of engagement version added"
+_STATUS_EVENT = "New program status available"
+
+
+async def _fetch_activities(client: httpx.AsyncClient, since: float, max_records: int = 3000) -> list:
+    """Newest-first activity feed, stopping once events are older than `since`."""
+    out, offset, limit = [], 0, 500
+    while offset < max_records:
+        body = (await _api_get(client, "/programs/activities", {"limit": limit, "offset": offset})).json()
+        batch = body.get("records", [])
+        out.extend(a for a in batch if (a.get("createdAt") or 0) >= since)
+        offset += limit
+        if not batch or offset >= body.get("maxCount", 0) or min((a.get("createdAt") or 0) for a in batch) < since:
+            break
+    return out
+
+
+async def _domains_version(client: httpx.AsyncClient, program_id: str, version_id: str, cache: dict) -> list:
+    key = (program_id, version_id)
+    if key not in cache:
+        try:
+            body = (await _api_get(client, f"/programs/{program_id}/domains/{version_id}")).json()
+            cache[key] = ((body.get("domains") or {}).get("content")) or []
+        except httpx.HTTPError:
+            cache[key] = None
+        await asyncio.sleep(0.3)
+    return cache[key]
+
+
+def _asset_map(assets: list) -> dict:
+    return {(a.get("endpoint") or "").strip().lower(): ((a.get("tier") or {}).get("value") or "?", (a.get("type") or {}).get("value") or "?")
+            for a in (assets or []) if a.get("endpoint")}
+
+
+def _diff_assets(old: list, new: list) -> dict:
+    o, n = _asset_map(old), _asset_map(new)
+    added = sorted((k, *n[k]) for k in n.keys() - o.keys())
+    removed = sorted((k, *o[k]) for k in o.keys() - n.keys())
+    retiered = sorted((k, o[k][0], n[k][0]) for k in n.keys() & o.keys() if o[k][0] != n[k][0])
+    return {"added": added, "removed": removed, "retiered": retiered}
+
+
+def _is_bounty_tier(tier: str) -> bool:
+    t = (tier or "").lower()
+    return not (t == "no bounty" or "out of scope" in t)
+
+
+def _program_labels() -> dict:
+    conn = _get_db()
+    rows = conn.execute("SELECT id, handle, name, min_bounty, max_bounty, currency FROM programs").fetchall()
+    conn.close()
+    return {r["id"]: dict(r) for r in rows}
+
+
+def _fmt_when(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
+@mcp.tool()
+async def recent_changes(days: int = 7, only_new_assets: bool = False, limit: int = 40) -> str:
+    """What changed on Intigriti recently: programs that ADDED in-scope assets (fresh, least-hunted
+    attack surface), re-tiered assets, published new rules of engagement, or opened/suspended.
+
+    Args:
+        days: Look-back window in days (default 7)
+        only_new_assets: Only list programs whose scope gained assets
+        limit: Maximum number of programs to list
+    """
+    since = time.time() - max(1, days) * 86400
+    labels = _program_labels()
+    cache: dict = {}
+    per_prog: dict = {}
+    async with httpx.AsyncClient(timeout=30) as client:
+        acts = await _fetch_activities(client, since)
+        dom_events: dict = {}
+        for a in acts:
+            pid = a.get("programId")
+            typ = (a.get("type") or {}).get("value")
+            entry = per_prog.setdefault(pid, {"added": [], "removed": [], "retiered": [], "roe": 0, "status": [], "last": 0, "updates": 0})
+            entry["last"] = max(entry["last"], a.get("createdAt") or 0)
+            act = a.get("activity") or {}
+            if typ == _DOMAINS_EVENT:
+                dom_events.setdefault(pid, []).append(a)
+            elif typ == _ROE_EVENT:
+                entry["roe"] += 1
+            elif typ == _STATUS_EVENT:
+                entry["status"].append(f"{(act.get('fromStatus') or {}).get('value')}→{(act.get('toStatus') or {}).get('value')}")
+
+        # Net scope change per program: oldest "from" version vs newest "to" version.
+        for pid, evs in dom_events.items():
+            evs.sort(key=lambda a: a.get("createdAt") or 0)
+            first, last = evs[0].get("activity") or {}, evs[-1].get("activity") or {}
+            old = await _domains_version(client, pid, first.get("fromVersionId"), cache) if first.get("fromVersionId") else []
+            new = await _domains_version(client, pid, last.get("toVersionId"), cache)
+            if new is None or old is None:
+                continue
+            d = _diff_assets(old, new)
+            for k in ("added", "removed", "retiered"):
+                per_prog[pid][k] = d[k]
+            per_prog[pid]["updates"] = len(evs)
+
+    def score(item):
+        pid, e = item
+        bounty_new = sum(1 for x in e["added"] if _is_bounty_tier(x[1]))
+        return (bounty_new, len(e["added"]), e["last"])
+
+    items = sorted(per_prog.items(), key=score, reverse=True)
+    if only_new_assets:
+        items = [it for it in items if any("out of scope" not in (x[1] or "").lower() for x in it[1]["added"])]
+    if not items:
+        return f"No program activity in the last {days} day(s)."
+    out = [f"# Intigriti changes — last {days} day(s) ({len(acts)} events, {len(per_prog)} programs)", ""]
+    for pid, e in items[:limit]:
+        lab = labels.get(pid)
+        name = f"{lab['name']} (`{lab['handle']}`)" if lab else f"program {pid[:8]}… (not in local DB — run fetch_programs)"
+        bounty = f" · {lab['min_bounty']:.0f}–{lab['max_bounty']:.0f} {lab['currency'] or ''}" if lab and lab["max_bounty"] else ""
+        out.append(f"## {name}{bounty} — last change {_fmt_when(e['last'])}")
+        added_sorted = sorted(e["added"], key=lambda x: (not _is_bounty_tier(x[1]), x[0]))
+        for ep, tier, typ in added_sorted[:25]:
+            if "out of scope" in (tier or "").lower():
+                out.append(f"- ⛔ new out-of-scope entry `{ep}` ({typ}) — do NOT test")
+            else:
+                out.append(f"- 🆕 {'💰' if _is_bounty_tier(tier) else '∅'} `{ep}` ({typ}, {tier})")
+        if len(e["added"]) > 25:
+            out.append(f"- … {len(e['added']) - 25} more new assets")
+        for ep, was, now in e["retiered"][:10]:
+            out.append(f"- ↕️ `{ep}` tier {was} → {now}")
+        for ep, tier, typ in e["removed"][:10]:
+            out.append(f"- ➖ `{ep}` removed ({tier})")
+        if e["roe"]:
+            out.append(f"- 📜 rules of engagement updated ×{e['roe']} — re-read before testing (get_program)")
+        for st in e["status"][-3:]:
+            out.append(f"- 🔁 status {st}")
+        out.append("")
+    out.append("_New bounty-tier assets (🆕💰) are the freshest surface: run fetch_program_scope(handle) then hack(handle)._")
+    return "\n".join(out)
+
+
+@mcp.tool()
+async def scope_diff(handle: str, lookback_days: int = 90) -> str:
+    """Show exactly what changed in a program's scope in its most recent scope update(s).
+
+    Args:
+        handle: Program handle (as in search_programs)
+        lookback_days: How far back to look for scope updates (default 90)
+    """
+    conn = _get_db()
+    pid = _program_id_for_handle(conn, handle)
+    conn.close()
+    if not pid:
+        return f"Program '{handle}' not found locally. Run fetch_programs() first."
+    since = time.time() - max(1, lookback_days) * 86400
+    cache: dict = {}
+    async with httpx.AsyncClient(timeout=30) as client:
+        acts = [a for a in await _fetch_activities(client, since, max_records=6000)
+                if a.get("programId") == pid and (a.get("type") or {}).get("value") == _DOMAINS_EVENT]
+        if not acts:
+            return f"No scope updates for `{handle}` in the last {lookback_days} days."
+        out = [f"# Scope changes for `{handle}` (last {lookback_days} days: {len(acts)} update(s))", ""]
+        for a in acts[:5]:
+            act = a.get("activity") or {}
+            old = await _domains_version(client, pid, act.get("fromVersionId"), cache) if act.get("fromVersionId") else []
+            new = await _domains_version(client, pid, act.get("toVersionId"), cache)
+            if new is None or old is None:
+                out.append(f"## {_fmt_when(a.get('createdAt') or 0)} — version not readable"); continue
+            d = _diff_assets(old, new)
+            out.append(f"## {_fmt_when(a.get('createdAt') or 0)} — +{len(d['added'])} / -{len(d['removed'])} / ↕{len(d['retiered'])}")
+            out += [f"- 🆕 {'💰' if _is_bounty_tier(t) else '∅'} `{ep}` ({ty}, {t})" for ep, t, ty in d["added"]]
+            out += [f"- ↕️ `{ep}` {w} → {n}" for ep, w, n in d["retiered"]]
+            out += [f"- ➖ `{ep}` ({t})" for ep, t, ty in d["removed"]]
+            out.append("")
+    return "\n".join(out)
+
+
 @mcp.tool()
 async def hack(handle: str) -> str:
     """Start a hacking session on an Intigriti program. Pulls fresh scope + ROE,
@@ -571,6 +753,33 @@ async def hack(handle: str) -> str:
         for s in oos:
             desc = f" — {s['description']}" if s["description"] else ""
             lines.append(f"- ⛔ `{s['endpoint']}` ({s['asset_type']}){desc}")
+
+    # Fresh attack surface: what changed in this program's scope recently
+    try:
+        conn_r = _get_db(); pid_r = _program_id_for_handle(conn_r, handle); conn_r.close()
+        if pid_r:
+            async with httpx.AsyncClient(timeout=30) as client_r:
+                acts_r = [a for a in await _fetch_activities(client_r, time.time() - 30 * 86400, max_records=3000)
+                          if a.get("programId") == pid_r]
+                dom_r = [a for a in acts_r if (a.get("type") or {}).get("value") == _DOMAINS_EVENT]
+                roe_r = [a for a in acts_r if (a.get("type") or {}).get("value") == _ROE_EVENT]
+                if dom_r or roe_r:
+                    lines.append("")
+                    lines.append("## Recent changes (last 30 days) — freshest surface first")
+                if dom_r:
+                    dom_r.sort(key=lambda a: a.get("createdAt") or 0)
+                    first_r, last_r = dom_r[0].get("activity") or {}, dom_r[-1].get("activity") or {}
+                    cache_r: dict = {}
+                    old_r = await _domains_version(client_r, pid_r, first_r.get("fromVersionId"), cache_r) if first_r.get("fromVersionId") else []
+                    new_r = await _domains_version(client_r, pid_r, last_r.get("toVersionId"), cache_r)
+                    if new_r is not None and old_r is not None:
+                        d_r = _diff_assets(old_r, new_r)
+                        lines.append(f"- Net scope change over {len(dom_r)} update(s) (latest {_fmt_when(dom_r[-1].get('createdAt') or 0)}): +{len(d_r['added'])} / -{len(d_r['removed'])} / ↕{len(d_r['retiered'])}")
+                        lines += [f"  - 🆕 {'💰' if _is_bounty_tier(t) else '∅'} `{ep}` ({ty}, {t})" for ep, t, ty in d_r["added"][:20]]
+                if roe_r:
+                    lines.append(f"- 📜 Rules of engagement changed {len(roe_r)}× in 30 days (latest {_fmt_when(roe_r[0].get('createdAt') or 0)}) — re-read the ROE below.")
+    except Exception as exc:  # never let change-tracking break the briefing
+        lines.append(f"_(change tracking unavailable: {type(exc).__name__})_")
 
     # Weakness-pattern hints from the KB (matched by program name keyword)
     kb = _get_disclosed_db()

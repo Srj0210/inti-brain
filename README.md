@@ -11,6 +11,33 @@ It's the Intigriti equivalent of [h1-brain](https://github.com/PatrikFehrenbach/
 > **Authorized testing only.** Use this against programs you are permitted to
 > test, and follow each program's scope and rules of engagement.
 
+## What's new in v2 — fresh attack surface, automatically
+
+New scope is the least-hunted surface on any program. inti-brain v2 reads the
+Intigriti program activity feed and **diffs scope versions** for you:
+
+- `recent_changes(days=7)` — every program that **added in-scope assets**, re-tiered
+  assets, published new rules of engagement, or opened/suspended in the window.
+  New bounty-tier assets (🆕💰) are ranked first.
+- `scope_diff(handle)` — exactly which assets were added / removed / re-tiered in a
+  program's recent scope updates.
+- `hack(handle)` now opens with a **Recent changes (last 30 days)** section, so the
+  freshest assets are the first thing your agent sees.
+
+Example (`recent_changes(days=14, only_new_assets=True)`):
+
+```
+## Mobile Vikings (`mobilevikings`) · 0–5000 EUR — last change 2026-12-10 06:38 UTC
+- 🆕 💰 `https://auth.mobilevikings.be` (Url, Tier 1)
+
+## SimScale (`simscale`) · 250–6000 EUR — last change 2026-12-20 12:34 UTC
+- 🆕 💰 `simscale mcp and oauth` (Other, Tier 2)
+- 📜 rules of engagement updated ×2 — re-read before testing (get_program)
+```
+
+Ask your assistant: *"What new bounty scope appeared on Intigriti this week?"* or
+*"Diff the scope of <handle> and brief me on the new assets."*
+
 ## What it does
 
 - Syncs every Intigriti program you can access (handle, name, bounty range,
@@ -65,6 +92,7 @@ For Claude Desktop, add an equivalent `mcpServers` entry pointing at
 1. `fetch_programs` — sync every program you can access.
 2. `sync_all_scopes(bounty_only=True)` — optional bulk scope pull for paying programs.
 3. `hack(handle)` — full attack briefing for one program (auto-pulls fresh scope).
+4. `recent_changes(days=7)` — weekly: where did new bounty scope appear?
 
 ## Tools
 
@@ -76,7 +104,9 @@ For Claude Desktop, add an equivalent `mcpServers` entry pointing at
 | `search_programs(query, bounty_only, status, industry, min_max_bounty, limit)` | Search synced programs |
 | `search_scopes(program, asset, bounty_only, asset_type, limit)` | Search scope entries |
 | `get_program(handle)` | Full program detail incl. ROE + scope (auto-syncs) |
-| `hack(handle)` | Attack briefing: scope by bounty tier, required header, safe-harbour/tooling flags, out-of-scope section, ROE, KB hits |
+| `hack(handle)` | Attack briefing: recent scope changes, scope by bounty tier, required header, safe-harbour/tooling flags, out-of-scope section, ROE, KB hits |
+| `recent_changes(days, only_new_assets, limit)` | Programs whose scope gained/lost/re-tiered assets, ROE updates and status changes in the window — net diff per program |
+| `scope_diff(handle, lookback_days)` | Asset-level diff of a program's recent scope versions |
 | `search_disclosed_reports(query, weakness, limit)` | Full-text pattern-KB search *(needs optional KB, below)* |
 | `get_disclosed_report(id)` | Full write-up from the pattern KB *(needs optional KB)* |
 
@@ -95,6 +125,8 @@ rest of the server works normally.
 - Auth: `Authorization: Bearer <researcher-api-token>`
 - Programs: `GET /programs?limit=&offset=` (offset pagination)
 - Program detail / scope: `GET /programs/{programId}`
+- Activity feed: `GET /programs/activities?limit=&offset=` (status, scope-version and ROE-version events, newest first)
+- Scope version: `GET /programs/{programId}/domains/{versionId}`
 
 ## Notes
 
